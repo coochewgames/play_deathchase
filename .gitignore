@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Working model (use named checkpoints instead)
+deathchase_model.zip
+
+# Auto-generated periodic checkpoints (ckpt_10000_steps.zip etc.)
+checkpoints/ckpt_*.zip
+
+# Training logs (large, regenerated each run)
+episode_log.jsonl
