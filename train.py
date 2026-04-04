@@ -206,11 +206,13 @@ def main() -> None:
         except socket.timeout as exc:
             timed_out = True
             logger.warning("Socket timed out; saving partial model: %s", exc)
+        except (RuntimeError, OSError) as exc:
+            logger.warning("Emulator connection lost; saving partial model: %s", exc)
     finally:
         try:
             model.save(args.model_out)
-            label  = ("partial (timeout)" if timed_out
-                      else ("partial (interrupted)" if not learn_completed else ""))
+            label  = ("partial (timeout)"    if timed_out
+                      else ("partial (emulator lost)" if not learn_completed else ""))
             suffix = f" [{label}]" if label else ""
             logger.info("Saved model to %s.zip%s", args.model_out, suffix)
         except Exception as exc:

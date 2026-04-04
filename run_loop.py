@@ -27,7 +27,8 @@ from pathlib import Path
 FUSE_BIN          = "/Users/roddy/Dev/fuse/fuse/fuse"
 FUSE_SOCKET       = "/tmp/fuse-ml.sock"
 FUSE_SNAPSHOT     = "/Users/roddy/Dev/fuse/play_deathchase/deathchase.szx"
-FUSE_SPEED        = 3000         # emulation speed % (headless; no rendering overhead)
+FUSE_SPEED_HEADLESS = 3000   # emulation speed % when headless (no rendering overhead)
+FUSE_SPEED_VISUAL   = 100    # emulation speed % when visual (100 = real-time)
 FUSE_READY_TIMEOUT_S = 30
 FUSE_READY_POLL_S    = 0.25
 
@@ -74,7 +75,7 @@ def kill_existing_fuse(socket_path: str) -> None:
         pass
 
 
-def launch_fuse(socket_path: str, snapshot: str, speed: int, visual: bool) -> subprocess.Popen:
+def launch_fuse(socket_path: str, snapshot: str, speed: int, visual: bool, scale: int = 1) -> subprocess.Popen:
     env = os.environ.copy()
     env["FUSE_ML_MODE"]            = "1"
     env["FUSE_ML_SOCKET"]          = socket_path
@@ -83,6 +84,9 @@ def launch_fuse(socket_path: str, snapshot: str, speed: int, visual: bool) -> su
         env["FUSE_ML_VISUAL"] = "0"
 
     cmd = [FUSE_BIN, f"--speed={speed}"]
+    if visual and scale > 1:
+        scaler_id = f"{scale}x" if scale <= 4 else "4x"
+        cmd += [f"--graphics-filter={scaler_id}"]
     print(f"[loop] Launching Fuse: {' '.join(cmd)}")
     return subprocess.Popen(
         cmd,
@@ -160,6 +164,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--continue-model",action="store_true",
                    help="Load --model-out if it exists and continue training")
     p.add_argument("--visual",        action="store_true")
+    p.add_argument("--scale",         type=int, default=1,
+                   help="Display scale factor when using --visual (1, 2, 3, or 4)")
+    p.add_argument("--fuse-speed",    type=int, default=None,
+                   help="Emulation speed %% (default: 3000 headless, 100 visual)")
     p.add_argument("--snapshot",      default=FUSE_SNAPSHOT)
     p.add_argument("--train-args",    default="",
                    help="Extra arguments forwarded to train.py (quote the whole string)")
@@ -171,6 +179,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args            = parse_args()
     extra_train_args = args.train_args.split() if args.train_args.strip() else []
+    fuse_speed = args.fuse_speed if args.fuse_speed is not None else (
+        FUSE_SPEED_VISUAL if args.visual else FUSE_SPEED_HEADLESS
+    )
     fuse_proc: subprocess.Popen | None = None
 
     def shutdown(signum=None, frame=None):
@@ -192,7 +203,7 @@ def main() -> None:
 
         kill_existing_fuse(FUSE_SOCKET)
 
-        fuse_proc = launch_fuse(FUSE_SOCKET, args.snapshot, FUSE_SPEED, args.visual)
+        fuse_proc = launch_fuse(FUSE_SOCKET, args.snapshot, fuse_speed, args.visual, args.scale)
 
         print(f"[loop] Waiting for Fuse (up to {FUSE_READY_TIMEOUT_S}s)…")
         if not wait_for_fuse(FUSE_SOCKET, FUSE_READY_TIMEOUT_S, FUSE_READY_POLL_S):

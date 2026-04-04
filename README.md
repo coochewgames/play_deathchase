@@ -121,7 +121,7 @@ A flat float32 vector of 41 values, combining memory reads and attribute grid pa
 
 ## Training results
 
-Training used PPO (`MlpPolicy`, hidden layers `[128, 128]`) via Stable Baselines3. Total training: ~4M PPO timesteps across multiple sessions.
+Training used PPO (`MlpPolicy`, hidden layers `[128, 128]`) via Stable Baselines3.
 
 | Phase | Avg episode steps | Avg reward | Notes |
 |---|---|---|---|
@@ -129,9 +129,11 @@ Training used PPO (`MlpPolicy`, hidden layers `[128, 128]`) via Stable Baselines
 | Ep 301–400 | 261 | 48 | Breakthrough — reliable kills begin |
 | Ep 701–800 | 721 | 257 | Surviving across multiple levels |
 | Ep 1401–1600 | 1,611 | 677 | Consistent multi-level play |
-| Ep 2401–2600 | 1,955 | 866 | Peak average performance |
+| Ep 2401–2600 | 1,955 | 866 | Peak average performance (pre-checkpoint-2) |
+| Last 20 (post-checkpoint-2) | 2,454 | 1,239 | New peak after LR reduction |
+| Peak (post-checkpoint-3) | 3,260 | 1,459 | Continued improvement at LR 5e-5 |
 
-**Best single episode:** 6,419 steps (~6.5 minutes of uninterrupted play on one life).
+**Best single episode:** 13,426 steps (~13.5 minutes of uninterrupted play on one life).
 
 The agent learned to:
 1. Maintain full speed (required for firing)
@@ -142,14 +144,87 @@ The agent learned to:
 
 ## Checkpoints
 
-| File | Episodes | Avg reward | Description |
-|---|---|---|---|
-| `checkpoints/checkpoint_ep3350_r874.zip` | 3,350 | 874 | First strong checkpoint — consistent multi-level survival |
+Named checkpoints are saved in `checkpoints/`. Each represents a stable policy worth preserving. The settings used to reach each checkpoint are documented below so the training progression can be reproduced.
 
-To restore from a checkpoint:
+| File | Best episode | Avg reward | Description |
+|---|---|---|---|
+| `checkpoints/checkpoint_ep3350_r874.zip` | 6,419 steps | 874 | First strong checkpoint — consistent multi-level survival |
+| `checkpoints/checkpoint_ep2_r6109.zip` | 11,563 steps | 1,239 | New all-time best — raised performance floor |
+| `checkpoints/checkpoint_ep58_r7169.zip` | 13,426 steps | 1,459 peak | New all-time best — ~13.5 minutes on one life |
+| `checkpoints/checkpoint_current.zip` | 13,426 steps | ~2,900 avg | Training state at wrap-up — resume from here |
+
+### How each checkpoint was reached
+
+**checkpoint_ep3350_r874** — trained from scratch with default settings:
 ```bash
-.venv/bin/python run_loop.py --iterations 10 --timesteps 200000 --continue-model \
-  --train-args "--load-model checkpoints/checkpoint_ep3350_r874"
+.venv/bin/python run_loop.py --iterations 20 --timesteps 200000
+# repeated across many sessions with --continue-model
+# learning rate: 3e-4 (default), then reduced to 5e-5 partway through
+```
+
+**checkpoint_ep2_r6109** — resumed from `checkpoint_ep3350_r874` with reduced learning rate:
+```bash
+.venv/bin/python run_loop.py --iterations 20 --timesteps 200000 \
+  --train-args "--load-model checkpoints/checkpoint_ep3350_r874 --learning-rate 5e-5"
+```
+LR of 5e-5 stabilised the policy and reduced oscillation compared to the default 3e-4.
+
+**checkpoint_ep58_r7169** — continued from `checkpoint_ep2_r6109` at the same LR:
+```bash
+.venv/bin/python run_loop.py --iterations 20 --timesteps 200000 \
+  --continue-model --train-args "--learning-rate 5e-5"
+# repeated across multiple sessions
+```
+
+**checkpoint_current** — training state at wrap-up, continuing from `checkpoint_ep58_r7169`:
+```bash
+.venv/bin/python run_loop.py --iterations 20 --timesteps 200000 \
+  --continue-model --train-args "--learning-rate 5e-5"
+# repeated across multiple sessions until plateau at ~2,900 avg steps
+```
+
+### To resume training from wrap-up point
+```bash
+.venv/bin/python run_loop.py --iterations 20 --timesteps 200000 \
+  --train-args "--load-model checkpoints/checkpoint_current --learning-rate 5e-5"
+```
+
+### To watch the trained agent
+```bash
+.venv/bin/python run_loop.py --visual --fuse-speed 2500 --scale 2 --timesteps 10000 \
+  --train-args "--load-model checkpoints/checkpoint_current --learning-rate 5e-5"
+```
+
+---
+
+## Next steps
+
+The policy has plateaued at around 2,900 avg steps / 13,426 best. Avenues to explore next:
+
+### 1. Increase the range reward
+The range reward (`+0.005` per step with a bike in range) is very small relative to the kill reward. Increasing it may encourage the agent to pursue bikes more aggressively rather than hanging back.
+```bash
+--train-args "--load-model checkpoints/checkpoint_current --learning-rate 5e-5 --range-reward 0.02"
+```
+Risk: agent may chase bikes while ignoring trees. Watch a visual run to check behaviour.
+
+### 2. Reduce learning rate further
+LR 5e-5 has been stable but the policy may still be oscillating slightly. Trying 2e-5 could tighten the floor without sacrificing progress.
+```bash
+--train-args "--load-model checkpoints/checkpoint_current --learning-rate 2e-5"
+```
+
+### 3. Expand the network
+The current `[128, 128]` MLP may lack capacity to improve further. Trying `[256, 256]` gives the policy more expressiveness — but requires training from scratch or significant re-learning from the checkpoint.
+```bash
+--train-args "--load-model checkpoints/checkpoint_current --learning-rate 5e-5 --net-arch 256,256"
+```
+Note: changing `net-arch` when loading an existing model will be rejected by SB3 — the architecture must match. This option requires starting fresh or retraining from an early checkpoint.
+
+### 4. Reduce the death penalty slightly
+The current penalty of `−50` makes survival the overwhelming priority. Reducing to `−30` may allow the agent to accept slightly more risk in exchange for faster kills. Combine with option 1 for best effect.
+```bash
+--train-args "--load-model checkpoints/checkpoint_current --learning-rate 5e-5 --death-penalty 30"
 ```
 
 ---
@@ -165,15 +240,16 @@ source .venv/bin/activate
 pip install stable-baselines3 gymnasium numpy torch
 ```
 
-**Run headless training:**
+**Run headless training from current best checkpoint:**
 ```bash
-.venv/bin/python run_loop.py --iterations 10 --timesteps 200000 --continue-model
+.venv/bin/python run_loop.py --iterations 20 --timesteps 200000 \
+  --train-args "--load-model checkpoints/checkpoint_ep2_r6109 --learning-rate 5e-5"
 ```
 
-**Watch the trained agent:**
+**Watch the trained agent (2500% speed, 2× window):**
 ```bash
-.venv/bin/python run_loop.py --visual --timesteps 10000 --continue-model \
-  --train-args "--visual-pace-ms 20"
+.venv/bin/python run_loop.py --visual --fuse-speed 2500 --scale 2 --timesteps 10000 \
+  --train-args "--load-model checkpoints/checkpoint_ep2_r6109 --learning-rate 5e-5"
 ```
 
 **Start fresh (no model):**
