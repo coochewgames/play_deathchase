@@ -4,6 +4,10 @@
     .venv/bin/python train_tick.py --timesteps 2000000
     .venv/bin/python train_tick.py --timesteps 2000000 --load-model tick_model
 
+Add --watch to see the model improve: a separate window plays short games at
+normal speed, loading the newest version of the model before each one. Training
+carries on at full speed behind it, and closing the window does not stop it.
+
 Launches its own headless Fuse per environment and closes them all at the end.
 Ctrl-C saves the model before stopping. Measure the result with evaluate.py.
 """
@@ -14,6 +18,7 @@ import argparse
 import contextlib
 import io
 import json
+import multiprocessing as mp
 import os
 import shutil
 import signal
@@ -42,6 +47,9 @@ class Progress(BaseCallback):
         self.recent = deque(maxlen=300)
         self.started = time.time()
 
+    def _on_training_start(self) -> None:
+        self.next_print += self.num_timesteps
+
     def _on_step(self) -> bool:
         for info, done in zip(self.locals["infos"], self.locals["dones"]):
             if not done:
@@ -64,6 +72,49 @@ class Progress(BaseCallback):
         return True
 
 
+class SaveLatest(BaseCallback):
+    """Keep a copy of the newest model for the --watch window."""
+
+    def __init__(self, path: str):
+        super().__init__()
+        self.path = path
+
+    def _on_step(self) -> bool:
+        return True
+
+    def _on_rollout_start(self) -> None:
+        self.model.save(self.path + ".new.zip")
+        os.replace(self.path + ".new.zip", self.path)            # never half-written
+
+
+def show_games(sock: str, model_path: str) -> None:
+    """Play the newest model at normal speed until the window or training closes."""
+    import torch
+
+    signal.signal(signal.SIGINT, signal.SIG_IGN)                 # the parent stops us
+    torch.set_num_threads(1)
+    env = DeathchaseTickEnv(sock, max_ticks=470, start_sectors=tuple(range(1, 9)), headless=False)
+    try:
+        while True:
+            if not os.path.exists(model_path):
+                time.sleep(0.5)
+                continue
+            model = PPO.load(model_path, device="cpu")
+            obs, _ = env.reset()
+            sector = 0
+            done = False
+            while not done:
+                action, _ = model.predict(obs, deterministic=True)
+                obs, _, died, stopped, info = env.step(int(action))
+                done = died or stopped
+                if info["sector"] != sector:
+                    sector = info["sector"]
+                    env._client.cmd(f"OVERLAY TRAINED {model.num_timesteps // 1000}K TICKS - SECTOR {sector}")
+            time.sleep(1.0)
+    except (RuntimeError, OSError):
+        pass                                                     # window closed
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train PPO with one decision per game tick")
     p.add_argument("--timesteps",     type=int,   default=2_000_000, help="Game ticks, over all environments")
@@ -81,6 +132,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--net-arch",      default="256,256")
     p.add_argument("--seed",          type=int,   default=0)
     p.add_argument("--fuse-speed",    type=int,   default=100_000)
+    p.add_argument("--watch",         action="store_true", help="Show the newest model playing while it trains")
+    p.add_argument("--scale",         type=int,   default=2, help="Window size with --watch: 1-4")
     return p.parse_args()
 
 
@@ -89,6 +142,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, signal.default_int_handler)   # save and clean up when killed too
     schedule = lambda left: args.learning_rate * (0.1 + 0.9 * left)
     tmp, fuses, vec_env, model, status = tempfile.mkdtemp(prefix="dc-"), [], None, None, 0
+    viewer = None
     try:
         socks = [os.path.join(tmp, f"{i}.sock") for i in range(args.envs)]
         with contextlib.redirect_stdout(io.StringIO()):
@@ -113,10 +167,22 @@ def main() -> int:
                         target_kl=0.03, policy_kwargs={"net_arch": layers}, device="cpu", seed=args.seed)
 
         callbacks = [Progress(args.episode_log, every=50_000)]
+        if args.watch:
+            sock, latest = os.path.join(tmp, "watch.sock"), os.path.join(tmp, "latest.zip")
+            with contextlib.redirect_stdout(io.StringIO()):
+                fuses.append(launch_fuse(sock, FUSE_SNAPSHOT, 100, visual=True, scale=args.scale))
+                ready = wait_for_fuse(sock, 30, 0.25)
+            if ready:
+                viewer = mp.get_context("spawn").Process(target=show_games, args=(sock, latest), daemon=True)
+                viewer.start()
+                callbacks.append(SaveLatest(latest))
+            else:
+                print("The --watch window did not open; training without it.")
         if args.checkpoint_freq:
             callbacks.append(CheckpointCallback(max(1, args.checkpoint_freq // args.envs),
-                                                "checkpoints", name_prefix="ckpt_tick"))
-        model.learn(args.timesteps, callback=callbacks)
+                                                "checkpoints", name_prefix="ckpt_" + os.path.basename(args.model_out)))
+        # A loaded model carries on counting from where it stopped
+        model.learn(args.timesteps, callback=callbacks, reset_num_timesteps=not args.load_model)
     except KeyboardInterrupt:
         print("\nInterrupted.")
         status = 130
@@ -126,6 +192,8 @@ def main() -> int:
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)           # don't cut the clean-up short
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if viewer is not None:
+            viewer.terminate()
         if model is not None and model.num_timesteps:
             model.save(args.model_out)
             print(f"Saved {args.model_out}.zip after {model.num_timesteps:,} ticks")

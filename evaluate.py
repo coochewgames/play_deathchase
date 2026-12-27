@@ -34,12 +34,13 @@ import tempfile
 
 import numpy as np
 
+from deathchase_tick_env import bikes_shot
+
 # Memory written to vary each episode, and read to track progress
 RNG_SEED_ADDR    = 0x5CB0   # 2 bytes: tree/bike random generator (high byte 0-7)
 RNG_COUNTER_ADDR = 0x5DCF   # 2 bytes
 SECTOR_ADDR      = 0x5DD1   # 1-8; returns to 1 after sector 8
 SECTORS          = 8
-BIKE_SCORE       = 1000     # score units in memory for one bike
 FRAMES_PER_MIN   = 50 * 60
 
 
@@ -65,7 +66,7 @@ def play_episode(env, model, seed: int, deterministic: bool, max_frames: int) ->
         frame = client.get_info()["frame_count"]
         frames[min(max(sector, 1), SECTORS) - 1] += frame - last_frame
         last_frame = frame
-        bikes += max(0, info["score"] - score) // BIKE_SCORE
+        bikes += bikes_shot(score, info["score"])
         score = info["score"]
         if died or sum(frames) >= max_frames:
             return {"seed": seed, "steps": steps, "died": bool(died), "bikes": bikes,

@@ -2,10 +2,10 @@
 
 RL training setup for **3D Deathchase** (ZX Spectrum, 1983, Micromega) using a custom **Fuse ML socket bridge** and a Python PPO agent.
 
-**Current best:** `checkpoints/tick_600k.zip`, trained from scratch in 11 minutes, crashes about once every 76 minutes of play. The earlier best, `checkpoints/checkpoint_current.zip`, crashes about once every 3.7 minutes. See [Per-tick model](#per-tick-model). To watch it play:
+**Current best:** `checkpoints/tick_penalty50.zip` crashes about once every 106 minutes of play (31 crashes in 180 games). It continues from `checkpoints/tick_600k.zip`, which was trained from scratch in 11 minutes and crashes about once every 67 minutes. The original best, `checkpoints/checkpoint_current.zip`, crashes about once every 3.7 minutes. See [Per-tick model](#per-tick-model). To watch it play:
 
 ```bash
-.venv/bin/python evaluate.py checkpoints/tick_600k --watch --episodes 1
+.venv/bin/python evaluate.py checkpoints/tick_penalty50 --watch --episodes 1
 ```
 
 ---
@@ -233,37 +233,56 @@ The original model (sections above) plateaued for reasons other than not knowing
 | Decisions | Every 3 frames | Once per pass of the game's main loop (6-7 frames), when the keys are read |
 | Trees | One rough value per column, from screen colours | Exact positions from the game's own grid |
 | Steering state | Not visible | Visible |
-| Reward | About +100 per bike, -50 per death | +1 per bike, -5 per crash |
+| Reward | About +100 per bike, -50 per death | A crash costs as much as 50 bikes earn (5 bikes for `tick_600k` and `tick_3600k`) |
 | Crash signal | When the life counter drops, about a second late | On the tick it happens |
 | Starts | Always the same state in sector 1 | Random seed, sectors 1-8 |
 
 These were changed together, so how much each one contributed is not known.
 
-Both models over the same 90 seeded games, capped at 20 minutes of game time:
+The models over the same 90 seeded games, capped at 20 minutes of game time:
 
-| | `checkpoint_current` | `tick_600k` |
-|---|---|---|
-| Games ending in a crash | 90 | 21 |
-| Mean game (minutes, capped at 20) | 3.7 | 17.8 |
-| Crashes per minute (95% CI) | 0.273 (0.243-0.309) | 0.013 (0.008-0.019) |
-| Bikes per minute | 4.69 | 5.38 |
+| | `checkpoint_current` | `tick_600k` | `tick_3600k` | `tick_penalty50` |
+|---|---|---|---|---|
+| Training | Original | From scratch, crash penalty 5 | `tick_600k` + 3M ticks, penalty 5 | `tick_600k` + 600k ticks, penalty 50 |
+| Games ending in a crash | 90 | 21 | 37 | 12 |
+| Mean game (minutes, capped at 20) | 3.7 | 17.8 | 15.7 | 18.8 |
+| Crashes per minute (95% CI) | 0.273 (0.243-0.309) | 0.013 (0.008-0.019) | 0.026 (0.019-0.035) | 0.007 (0.003-0.012) |
+| Bikes per minute (approximate) | 4.7 | 4.0 | 4.8 | 4.3 |
+
+On 90 further games (`--first-seed 1000`), `tick_600k` crashed in 26 and `tick_penalty50` in 19. Over all 180 games that is 47 against 31, or 0.015 (0.011-0.019) against 0.009 (0.006-0.013) crashes per minute. A gap that size would arise by chance about 1 time in 16, so `tick_penalty50` is probably, not certainly, better.
+
+At a penalty of 5, more training made the model shoot more and crash more: after about 500,000 extra ticks, 53 of the 90 games ended in a crash. At 50 that did not happen. Each setting was trained only once.
+
+The game adds 15,000 points for finishing sector 8. That is no longer counted as 15 bikes, in the results or the reward. The models above were trained while it was, and `evaluate.py` figures saved before this change are too high.
 
 The game always seems to leave an escape: a look-ahead player that knows the rules played four 39-minute runs without crashing. So the remaining crashes should be avoidable.
 
 **Train from scratch, or continue** (uses 6 headless Fuse instances by default; Ctrl-C saves first):
 ```bash
 .venv/bin/python train_tick.py --timesteps 600000
-.venv/bin/python train_tick.py --timesteps 3000000 --load-model checkpoints/tick_600k
+.venv/bin/python train_tick.py --timesteps 600000 --learning-rate 2e-4 --load-model checkpoints/tick_penalty50
 ```
+
+Add `--watch` to either command to open a window that plays short games at normal speed, using the newest version of the model each time. Training continues at full speed behind it, and closing the window does not stop it.
 
 The result is saved as `tick_model.zip`, which git ignores. Copy a good one into `checkpoints/` under its own name.
 
 ---
 
-## Next steps
+## Status
 
-1. Train the per-tick model for longer. Crash rates were still falling when the 600,000-tick run ended.
-2. Look at the remaining crashes, most of which are in sectors 5-8.
+`checkpoints/tick_penalty50.zip` is the final model. Training stopped here because further gains looked small for the time they would take. It still crashes about once every 106 minutes.
+
+How it was trained, with 6 environments and the other `train_tick.py` settings at their defaults:
+
+| Stage | Start | Ticks | Learning rate | Crash penalty | Result |
+|---|---|---|---|---|---|
+| 1 | From scratch | 600,000 | 3e-4 (default) | 5 | `tick_600k` |
+| 2 | `tick_600k` | 600,000 | 2e-4 | 50 | `tick_penalty50` |
+
+The code now uses the stage 2 penalty (`CRASH_PENALTY` in `deathchase_tick_env.py`). Training from scratch at 50 has not been tried.
+
+If anyone picks this up again: crashes are now rare, so try `--n-steps 2048` to put more of them in each update, or start games shortly before a crash to practise the hard moments.
 
 ---
 

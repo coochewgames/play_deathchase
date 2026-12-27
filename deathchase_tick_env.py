@@ -8,7 +8,8 @@ older checkpoints):
                speed), not a fixed 3 frames, so every action is read by the game.
   Observation  Tree positions come from the game's own grid in memory, and the
                agent can see its steering state. See build_obs().
-  Reward       +1 per bike shot, -5 for a crash, so surviving outranks hunting.
+  Reward       +1 per bike shot, -50 for a crash, both times REWARD_SCALE. At -5,
+               long training bought more bikes with more crashes.
   Crash        The episode ends on the tick of the crash, not about a second
                later when the life counter drops.
   Start        reset() varies the random seed and, if asked, the sector.
@@ -48,8 +49,16 @@ N_STATE    = 16
 OBS_SIZE   = N_STATE + COLS + NEAR_ROWS * (NEAR_COLS.stop - NEAR_COLS.start)
 
 BIKE_REWARD   = 1.0
-CRASH_PENALTY = 5.0
+CRASH_PENALTY = 50.0
+REWARD_SCALE  = 0.1                      # keeps rewards small enough for PPO to learn steadily
 BIKE_SCORE    = 1000                     # score units in memory per bike
+LOOP_BONUS    = 15000                    # score units for finishing sector 8
+
+
+def bikes_shot(before: int, after: int) -> int:
+    """Bikes behind a score change, leaving out the bonus for finishing sector 8."""
+    gained = max(0, after - before)
+    return (gained - LOOP_BONUS if gained >= LOOP_BONUS else gained) // BIKE_SCORE
 
 
 def _signed(b: int) -> int:
@@ -172,12 +181,12 @@ class DeathchaseTickEnv(gym.Env):
         self._ticks += 1
         obs = self._observe()
         score, lives = self._read_score_and_lives()
-        bikes = max(0, score - self._score) // BIKE_SCORE
+        bikes = bikes_shot(self._score, score)
         died = self._crashed or lives < self._lives
         self._score, self._lives = score, lives
         self._bikes += bikes
 
-        reward = BIKE_REWARD * bikes - (CRASH_PENALTY if died else 0.0)
+        reward = REWARD_SCALE * (BIKE_REWARD * bikes - (CRASH_PENALTY if died else 0.0))
         truncated = not died and 0 < self.max_ticks <= self._ticks
         info = {"score": score, "lives": lives, "bikes": self._bikes, "frames": self._frames,
                 "sector": self._game[SECTOR_ADDR - GAME_ADDR], "start_sector": self._start_sector}
