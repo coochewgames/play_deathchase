@@ -2,6 +2,12 @@
 
 RL training setup for **3D Deathchase** (ZX Spectrum, 1983, Micromega) using a custom **Fuse ML socket bridge** and a Python PPO agent.
 
+**Current best:** `checkpoints/tick_600k.zip`, trained from scratch in 11 minutes, crashes about once every 76 minutes of play. The earlier best, `checkpoints/checkpoint_current.zip`, crashes about once every 3.7 minutes. See [Per-tick model](#per-tick-model). To watch it play:
+
+```bash
+.venv/bin/python evaluate.py checkpoints/tick_600k --watch --episodes 1
+```
+
 ---
 
 ## Background
@@ -67,7 +73,7 @@ All addresses verified against Ritchie Swann's annotated disassembly at https://
 | Bike 1/2 X position | `$5DC6`/`$5DC7` | pixel position 0–255 |
 | Photon bolt active | `$5DD7` | `1` = bolt in flight |
 
-**Score encoding note:** The game stores the score without its trailing zero. Memory value `38` displays as `380` on screen. Each bike kill adds 10 memory units (= 100 displayed points).
+**Score encoding note:** The game stores the score without its trailing zero. Memory value `38` displays as `380` on screen. Each bike kill adds 1,000 memory units, so it earns +100 under the original reward function below, twice the death penalty.
 
 ---
 
@@ -197,48 +203,81 @@ LR of 5e-5 stabilised the policy and reduced oscillation compared to the default
 
 ---
 
+## Evaluating a model
+
+Training figures come from a policy that is still exploring, always from the same start. To measure or compare models, use `evaluate.py`. It plays 90 games with fixed random seeds and reports deaths per minute of play, by sector, with confidence intervals:
+
+```bash
+.venv/bin/python evaluate.py checkpoints/checkpoint_current
+.venv/bin/python evaluate.py checkpoints/checkpoint_current --stochastic --out eval.json
+```
+
+It launches its own headless Fuse instances (2 by default, see `--workers`) on private sockets and closes them afterwards.
+
+`analysis/ram_players.py` shows what the game allows. Its players read tree positions from memory, so they are references, not learned policies:
+
+```bash
+.venv/bin/python analysis/ram_players.py shield    # trained model + override of fatal steers
+.venv/bin/python analysis/ram_players.py planner   # look-ahead only, no model
+.venv/bin/python analysis/ram_players.py rhythm    # steers on alternate ticks, ignores trees
+```
+
+---
+
+## Per-tick model
+
+The original model (sections above) plateaued for reasons other than not knowing that trees move: showing it four frames instead of one barely helped. `deathchase_tick_env.py` and `train_tick.py` change what looked most likely to matter:
+
+| | Original | Per-tick |
+|---|---|---|
+| Decisions | Every 3 frames | Once per pass of the game's main loop (6-7 frames), when the keys are read |
+| Trees | One rough value per column, from screen colours | Exact positions from the game's own grid |
+| Steering state | Not visible | Visible |
+| Reward | About +100 per bike, -50 per death | +1 per bike, -5 per crash |
+| Crash signal | When the life counter drops, about a second late | On the tick it happens |
+| Starts | Always the same state in sector 1 | Random seed, sectors 1-8 |
+
+These were changed together, so how much each one contributed is not known.
+
+Both models over the same 90 seeded games, capped at 20 minutes of game time:
+
+| | `checkpoint_current` | `tick_600k` |
+|---|---|---|
+| Games ending in a crash | 90 | 21 |
+| Mean game (minutes, capped at 20) | 3.7 | 17.8 |
+| Crashes per minute (95% CI) | 0.273 (0.243-0.309) | 0.013 (0.008-0.019) |
+| Bikes per minute | 4.69 | 5.38 |
+
+The game always seems to leave an escape: a look-ahead player that knows the rules played four 39-minute runs without crashing. So the remaining crashes should be avoidable.
+
+**Train from scratch, or continue** (uses 6 headless Fuse instances by default; Ctrl-C saves first):
+```bash
+.venv/bin/python train_tick.py --timesteps 600000
+.venv/bin/python train_tick.py --timesteps 3000000 --load-model checkpoints/tick_600k
+```
+
+The result is saved as `tick_model.zip`, which git ignores. Copy a good one into `checkpoints/` under its own name.
+
+---
+
 ## Next steps
 
-The policy has plateaued at around 2,900 avg steps / 13,426 best. Avenues to explore next:
-
-### 1. Increase the range reward
-The range reward (`+0.005` per step with a bike in range) is very small relative to the kill reward. Increasing it may encourage the agent to pursue bikes more aggressively rather than hanging back.
-```bash
---train-args "--load-model checkpoints/checkpoint_current --learning-rate 5e-5 --range-reward 0.02"
-```
-Risk: agent may chase bikes while ignoring trees. Watch a visual run to check behaviour.
-
-### 2. Reduce learning rate further
-LR 5e-5 has been stable but the policy may still be oscillating slightly. Trying 2e-5 could tighten the floor without sacrificing progress.
-```bash
---train-args "--load-model checkpoints/checkpoint_current --learning-rate 2e-5"
-```
-
-### 3. Expand the network
-The current `[128, 128]` MLP may lack capacity to improve further. Trying `[256, 256]` gives the policy more expressiveness — but requires training from scratch or significant re-learning from the checkpoint.
-```bash
---train-args "--load-model checkpoints/checkpoint_current --learning-rate 5e-5 --net-arch 256,256"
-```
-Note: changing `net-arch` when loading an existing model will be rejected by SB3 — the architecture must match. This option requires starting fresh or retraining from an early checkpoint.
-
-### 4. Reduce the death penalty slightly
-The current penalty of `−50` makes survival the overwhelming priority. Reducing to `−30` may allow the agent to accept slightly more risk in exchange for faster kills. Combine with option 1 for best effect.
-```bash
---train-args "--load-model checkpoints/checkpoint_current --learning-rate 5e-5 --death-penalty 30"
-```
+1. Train the per-tick model for longer. Crash rates were still falling when the 600,000-tick run ended.
+2. Look at the remaining crashes, most of which are in sectors 5-8.
 
 ---
 
 ## Setup
 
-**Requirements:** Python 3.9+, Fuse with ML bridge compiled from `../fuse/` with the `"0"` no-op fix applied.
+**Requirements:** Python 3.9+, Fuse with ML bridge compiled from `../fuse/` with the `"0"` no-op fix applied. Use a build that includes the December 2026 event-timer fix: without it, Fuse can lock up or crash at high `--speed`.
 
 ```bash
 cd play_deathchase
 python3 -m venv .venv
-source .venv/bin/activate
-pip install stable-baselines3 gymnasium numpy torch
+.venv/bin/pip install -r requirements.txt
 ```
+
+`.venv` holds this project's Python packages. Git ignores it, so never commit it. If it goes missing or breaks, delete it and run the last two commands again. Commit `requirements.txt` instead, which lists what to install.
 
 **Run headless training from current best checkpoint:**
 ```bash
@@ -265,8 +304,14 @@ pip install stable-baselines3 gymnasium numpy torch
 |---|---|
 | `deathchase_env.py` | Gymnasium environment — observation, actions, reward |
 | `deathchase_data.py` | ZX Spectrum memory map constants |
-| `train.py` | PPO training entry point |
+| `deathchase_tick_env.py` | Per-tick environment used by the current best model |
+| `train_tick.py` | Trains the per-tick model |
+| `train.py` | Original PPO training entry point |
 | `run_loop.py` | Orchestrates Fuse launch and training iterations |
+| `evaluate.py` | Measures a trained model over seeded games |
+| `analysis/ram_players.py` | Reference players that read tree positions from memory |
+| `analysis/plan.c`, `analysis/sim.c` | C port of the tree, steering and collision code, used by the reference players |
+| `requirements.txt` | Python packages to install into `.venv` |
 | `ml_client.py` | UNIX socket client for the Fuse ML bridge |
 | `deathchase.szx` | Fuse save state used as episode reset point |
 | `3D Death Chase (1983)(Micromega).tzx` | Original tape image |
